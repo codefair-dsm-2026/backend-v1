@@ -143,6 +143,7 @@ def test_page():
       <input id="documentId" type="number" placeholder="document id">
       <div class="buttons">
         <button onclick="getDocument()">get</button>
+        <button onclick="listParagraphs()">paragraphs</button>
         <button onclick="downloadPdf()">pdf</button>
         <button onclick="deleteDocument()">delete</button>
       </div>
@@ -255,7 +256,7 @@ def test_page():
       }
 
       const items = data.map((doc) => (
-        `<li><b>${doc.id}</b> ${doc.title} <small>(${doc.file_type}, ${doc.created_at})</small></li>`
+        `<li><b>${doc.id}</b> ${doc.title} <small>(${doc.created_at})</small></li>`
       )).join("");
       showHtml(`<ol class="doc-list">${items}</ol>`);
     }
@@ -266,6 +267,15 @@ def test_page():
 
     function getDocument() {
       requestJson(`/documents/${getDocumentId()}`);
+    }
+
+    function listParagraphs() {
+      const id = getDocumentId();
+      if (!id) {
+        show("문서 ID를 입력하세요.");
+        return;
+      }
+      requestJson(`/documents/${id}/paragraphs`);
     }
 
     function deleteDocument() {

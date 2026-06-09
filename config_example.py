@@ -23,3 +23,4 @@ SESSION_COOKIE_SECURE = os.getenv("SESSION_COOKIE_SECURE", "false").lower() == "
 TESSERACT_CMD = os.getenv("TESSERACT_CMD", "C:\\Program Files\\Tesseract-OCR\\tesseract.exe")
 OCR_LANGUAGE = os.getenv("OCR_LANGUAGE", "kor+eng")
 PDF_FONT_PATH = os.getenv("PDF_FONT_PATH", "C:\\Users\\USER\\AppData\\Local\\Microsoft\\Windows\\Fonts\\Hancom Gothic Regular.ttf")
+UPLOAD_MAX_BYTES = int(os.getenv("UPLOAD_MAX_BYTES", str(10 * 1024 * 1024)))

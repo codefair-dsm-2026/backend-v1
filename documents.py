@@ -9,16 +9,25 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from pypdf import PdfReader
 from sqlalchemy import DateTime, ForeignKey, Integer, String, inspect, text
-from sqlalchemy.dialects.mysql import LONGTEXT, JSON
+from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import Mapped, mapped_column
 
 from auth import Base, CurrentUser, DbSession, engine, utc_now
-from config import OCR_LANGUAGE, PDF_FONT_PATH, TESSERACT_CMD
+from config import OCR_LANGUAGE, PDF_FONT_PATH, TESSERACT_CMD, UPLOAD_MAX_BYTES
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
 PDF_EXTENSIONS = {".pdf"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+ALLOWED_EXTENSIONS = PDF_EXTENSIONS | IMAGE_EXTENSIONS
+ALLOWED_IMAGE_CONTENT_TYPES = {
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/bmp",
+    "image/tiff",
+}
+UPLOAD_READ_CHUNK_SIZE = 1024 * 1024
 
 
 class DocumentText(Base):
@@ -32,55 +41,7 @@ class DocumentText(Base):
         nullable=False,
     )
     title: Mapped[str] = mapped_column(String(255), nullable=False)
-    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
-    content_type: Mapped[str] = mapped_column(String(100), nullable=False)
-    file_type: Mapped[str] = mapped_column(String(20), nullable=False)
-    ocr_text: Mapped[str] = mapped_column("extracted_text", LONGTEXT, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
-
-
-class DocumentResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: int
-    user_email: str
-    title: str
-    original_filename: str
-    content_type: str
-    file_type: str
-    ocr_text: str
-    created_at: datetime
-
-
-class DocumentListItem(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: int
-    title: str
-    original_filename: str
-    file_type: str
-    created_at: datetime
-
-
-class PreprocessParagraphInput(BaseModel):
-    index: int
-    text: str
-
-
-class PreprocessDocumentRequest(BaseModel):
-    value: list[PreprocessParagraphInput]
-
-
-class ExpressionFindingInput(BaseModel):
-    start_index: int
-    end_index: int
-    word: str
-    reason: str
-    replace_word: str
-
-
-class ExpressionFindingRequest(BaseModel):
-    value: list[ExpressionFindingInput]
 
 
 class DocumentParagraph(Base):
@@ -94,8 +55,17 @@ class DocumentParagraph(Base):
         nullable=False,
     )
     paragraph_index: Mapped[int] = mapped_column(Integer, nullable=False)
-    text: Mapped[str] = mapped_column(LONGTEXT, nullable=False)
+    content: Mapped[str] = mapped_column(LONGTEXT, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+
+
+class DocumentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    user_email: str
+    title: str
+    created_at: datetime
 
 
 class DocumentParagraphResponse(BaseModel):
@@ -104,49 +74,32 @@ class DocumentParagraphResponse(BaseModel):
     id: int
     document_id: int
     paragraph_index: int
-    text: str
+    content: str
     created_at: datetime
 
 
-class ParagraphExpressionFinding(Base):
-    __tablename__ = "paragraph_expression_findings"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    paragraph_id: Mapped[int] = mapped_column(
-        Integer,
-        ForeignKey("document_paragraphs.id", ondelete="CASCADE"),
-        index=True,
-        nullable=False,
-    )
-    start_index: Mapped[int] = mapped_column(Integer, nullable=False)
-    end_index: Mapped[int] = mapped_column(Integer, nullable=False)
-    word: Mapped[str] = mapped_column(String(255), nullable=False)
-    reason: Mapped[str] = mapped_column(String(255), nullable=False)
-    replace_word: Mapped[str] = mapped_column(String(255), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
-
-
-class ParagraphExpressionFindingResponse(BaseModel):
+class DocumentListItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    paragraph_id: int
-    start_index: int
-    end_index: int
-    word: str
-    reason: str
-    replace_word: str
+    title: str
     created_at: datetime
 
 
 def init_documents_db() -> None:
     inspector = inspect(engine)
-    if "document_texts" not in inspector.get_table_names():
+    table_names = set(inspector.get_table_names())
+
+    with engine.begin() as connection:
+        if "paragraph_expression_findings" in table_names:
+            connection.execute(text("DROP TABLE paragraph_expression_findings"))
+
+    if "document_texts" not in table_names:
         return
 
     column_names = {column["name"] for column in inspector.get_columns("document_texts")}
-    if "title" not in column_names:
-        with engine.begin() as connection:
+    with engine.begin() as connection:
+        if "title" not in column_names:
             connection.execute(
                 text(
                     "ALTER TABLE document_texts "
@@ -154,6 +107,20 @@ def init_documents_db() -> None:
                     "AFTER user_email"
                 )
             )
+        for column_name in ("original_filename", "content_type", "file_type", "extracted_text"):
+            if column_name in column_names:
+                connection.execute(text(f"ALTER TABLE document_texts DROP COLUMN {column_name}"))
+
+    inspector = inspect(engine)
+    if "document_paragraphs" in inspector.get_table_names():
+        paragraph_column_names = {
+            column["name"] for column in inspector.get_columns("document_paragraphs")
+        }
+        with engine.begin() as connection:
+            if "text" in paragraph_column_names and "content" not in paragraph_column_names:
+                connection.execute(
+                    text("ALTER TABLE document_paragraphs CHANGE COLUMN text content LONGTEXT NOT NULL")
+                )
 
 
 def detect_file_type(filename: str, content_type: str) -> str:
@@ -166,6 +133,61 @@ def detect_file_type(filename: str, content_type: str) -> str:
         return "image"
 
     raise HTTPException(status_code=400, detail="PDF 또는 이미지 파일만 업로드할 수 있습니다.")
+
+
+def validate_upload_file(filename: str, content_type: str, file_bytes: bytes) -> None:
+    suffix = Path(filename).suffix.lower()
+
+    if suffix not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="허용되지 않는 파일 확장자입니다.")
+
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="빈 파일은 업로드할 수 없습니다.")
+
+    if len(file_bytes) > UPLOAD_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="업로드 가능한 파일 크기를 초과했습니다.")
+
+    if suffix in PDF_EXTENSIONS:
+        if content_type != "application/pdf":
+            raise HTTPException(status_code=400, detail="PDF MIME 타입이 올바르지 않습니다.")
+        if not file_bytes.startswith(b"%PDF"):
+            raise HTTPException(status_code=400, detail="PDF 파일 시그니처가 올바르지 않습니다.")
+        return
+
+    if content_type not in ALLOWED_IMAGE_CONTENT_TYPES:
+        raise HTTPException(status_code=400, detail="이미지 MIME 타입이 올바르지 않습니다.")
+
+    signatures = {
+        ".png": (b"\x89PNG\r\n\x1a\n",),
+        ".jpg": (b"\xff\xd8\xff",),
+        ".jpeg": (b"\xff\xd8\xff",),
+        ".webp": (b"RIFF",),
+        ".bmp": (b"BM",),
+        ".tif": (b"II*\x00", b"MM\x00*"),
+        ".tiff": (b"II*\x00", b"MM\x00*"),
+    }
+    if not any(file_bytes.startswith(signature) for signature in signatures[suffix]):
+        raise HTTPException(status_code=400, detail="이미지 파일 시그니처가 올바르지 않습니다.")
+
+    if suffix == ".webp" and file_bytes[8:12] != b"WEBP":
+        raise HTTPException(status_code=400, detail="WEBP 파일 시그니처가 올바르지 않습니다.")
+
+
+async def read_upload_file_with_limit(file: UploadFile) -> bytes:
+    chunks: list[bytes] = []
+    total_size = 0
+
+    while True:
+        chunk = await file.read(UPLOAD_READ_CHUNK_SIZE)
+        if not chunk:
+            break
+
+        total_size += len(chunk)
+        if total_size > UPLOAD_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="업로드 가능한 파일 크기를 초과했습니다.")
+        chunks.append(chunk)
+
+    return b"".join(chunks)
 
 
 def extract_pdf_text(file_bytes: bytes) -> str:
@@ -210,7 +232,37 @@ def extract_text(file_bytes: bytes, file_type: str) -> str:
     return text
 
 
-def build_pdf(document: DocumentText) -> BytesIO:
+def split_text_to_paragraphs(text: str) -> list[str]:
+    paragraphs: list[str] = []
+    current_lines: list[str] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line:
+            current_lines.append(line)
+            continue
+
+        if current_lines:
+            paragraphs.append("\n".join(current_lines))
+            current_lines = []
+
+    if current_lines:
+        paragraphs.append("\n".join(current_lines))
+
+    return paragraphs or [text.strip()]
+
+
+def get_document_text_from_paragraphs(document_id: int, db) -> str:
+    paragraphs = (
+        db.query(DocumentParagraph)
+        .filter(DocumentParagraph.document_id == document_id)
+        .order_by(DocumentParagraph.paragraph_index.asc())
+        .all()
+    )
+    return "\n\n".join(paragraph.content for paragraph in paragraphs)
+
+
+def build_pdf(document: DocumentText, extracted_text: str) -> BytesIO:
     try:
         from reportlab.lib.pagesizes import A4
         from reportlab.pdfbase import pdfmetrics
@@ -310,10 +362,9 @@ def build_pdf(document: DocumentText) -> BytesIO:
 
     draw_line(document.title, 14)
     draw_line(f"owner: {document.user_email}", 9)
-    draw_line(f"file: {document.original_filename}", 9)
     draw_line("", 9)
 
-    for raw_line in document.ocr_text.splitlines():
+    for raw_line in extracted_text.splitlines():
         line = raw_line.strip()
         if not line:
             draw_line("", 10)
@@ -351,18 +402,6 @@ def get_user_document(document_id: int, user_email: str, db) -> DocumentText:
     return document
 
 
-def get_user_paragraph(paragraph_id: int, document_id: int, user_email: str, db) -> DocumentParagraph:
-    paragraph = db.get(DocumentParagraph, paragraph_id)
-    if not paragraph or paragraph.document_id != document_id:
-        raise HTTPException(status_code=404, detail="문단을 찾을 수 없습니다.")
-
-    document = db.get(DocumentText, document_id)
-    if not document or document.user_email != user_email:
-        raise HTTPException(status_code=404, detail="문서를 찾을 수 없습니다.")
-
-    return paragraph
-
-
 @router.post("/upload", response_model=DocumentResponse)
 async def upload_document(
     file: Annotated[UploadFile, File(...)],
@@ -372,24 +411,29 @@ async def upload_document(
     filename = file.filename or "uploaded-file"
     content_type = file.content_type or "application/octet-stream"
     file_type = detect_file_type(filename, content_type)
-    file_bytes = await file.read()
+    file_bytes = await read_upload_file_with_limit(file)
 
-    if not file_bytes:
-        raise HTTPException(status_code=400, detail="빈 파일은 업로드할 수 없습니다.")
-
+    validate_upload_file(filename, content_type, file_bytes)
     ocr_text = extract_text(file_bytes, file_type)
     document = DocumentText(
         user_email=user.email,
         title=filename,
-        original_filename=filename,
-        content_type=content_type,
-        file_type=file_type,
-        ocr_text=ocr_text,
     )
 
     db.add(document)
     db.commit()
     db.refresh(document)
+
+    paragraphs = [
+        DocumentParagraph(
+            document_id=document.id,
+            paragraph_index=index,
+            content=paragraph,
+        )
+        for index, paragraph in enumerate(split_text_to_paragraphs(ocr_text))
+    ]
+    db.add_all(paragraphs)
+    db.commit()
 
     return document
 
@@ -414,39 +458,6 @@ def list_document_titles(user: CurrentUser, db: DbSession):
     )
 
 
-@router.post("/{document_id}/preprocess", response_model=list[DocumentParagraphResponse])
-def save_preprocessed_paragraphs(
-    document_id: int,
-    payload: PreprocessDocumentRequest,
-    user: CurrentUser,
-    db: DbSession,
-):
-    document = get_user_document(document_id, user.email, db)
-
-    db.query(DocumentParagraph).filter(DocumentParagraph.document_id == document.id).delete(
-        synchronize_session=False
-    )
-
-    paragraphs = [
-        DocumentParagraph(
-            document_id=document.id,
-            paragraph_index=item.index,
-            text=item.text,
-        )
-        for item in payload.value
-    ]
-
-    db.add_all(paragraphs)
-    db.commit()
-
-    return (
-        db.query(DocumentParagraph)
-        .filter(DocumentParagraph.document_id == document.id)
-        .order_by(DocumentParagraph.paragraph_index.asc())
-        .all()
-    )
-
-
 @router.get("/{document_id}/paragraphs", response_model=list[DocumentParagraphResponse])
 def list_document_paragraphs(document_id: int, user: CurrentUser, db: DbSession):
     document = get_user_document(document_id, user.email, db)
@@ -454,65 +465,6 @@ def list_document_paragraphs(document_id: int, user: CurrentUser, db: DbSession)
         db.query(DocumentParagraph)
         .filter(DocumentParagraph.document_id == document.id)
         .order_by(DocumentParagraph.paragraph_index.asc())
-        .all()
-    )
-
-
-@router.post(
-    "/{document_id}/paragraphs/{paragraph_id}/expressions",
-    response_model=list[ParagraphExpressionFindingResponse],
-)
-def save_expression_findings(
-    document_id: int,
-    paragraph_id: int,
-    payload: ExpressionFindingRequest,
-    user: CurrentUser,
-    db: DbSession,
-):
-    paragraph = get_user_paragraph(paragraph_id, document_id, user.email, db)
-
-    db.query(ParagraphExpressionFinding).filter(
-        ParagraphExpressionFinding.paragraph_id == paragraph.id
-    ).delete(synchronize_session=False)
-
-    findings = [
-        ParagraphExpressionFinding(
-            paragraph_id=paragraph.id,
-            start_index=item.start_index,
-            end_index=item.end_index,
-            word=item.word,
-            reason=item.reason,
-            replace_word=item.replace_word,
-        )
-        for item in payload.value
-    ]
-
-    db.add_all(findings)
-    db.commit()
-
-    return (
-        db.query(ParagraphExpressionFinding)
-        .filter(ParagraphExpressionFinding.paragraph_id == paragraph.id)
-        .order_by(ParagraphExpressionFinding.start_index.asc())
-        .all()
-    )
-
-
-@router.get(
-    "/{document_id}/paragraphs/{paragraph_id}/expressions",
-    response_model=list[ParagraphExpressionFindingResponse],
-)
-def list_expression_findings(
-    document_id: int,
-    paragraph_id: int,
-    user: CurrentUser,
-    db: DbSession,
-):
-    paragraph = get_user_paragraph(paragraph_id, document_id, user.email, db)
-    return (
-        db.query(ParagraphExpressionFinding)
-        .filter(ParagraphExpressionFinding.paragraph_id == paragraph.id)
-        .order_by(ParagraphExpressionFinding.start_index.asc())
         .all()
     )
 
@@ -530,8 +482,11 @@ def delete_document(document_id: int, user: CurrentUser, db: DbSession):
 @router.get("/{document_id}/pdf")
 def download_document_pdf(document_id: int, user: CurrentUser, db: DbSession):
     document = get_user_document(document_id, user.email, db)
+    extracted_text = get_document_text_from_paragraphs(document.id, db)
+    if not extracted_text:
+        raise HTTPException(status_code=404, detail="저장된 문단이 없습니다.")
 
-    pdf_buffer = build_pdf(document)
+    pdf_buffer = build_pdf(document, extracted_text)
 
     return StreamingResponse(
         pdf_buffer,
